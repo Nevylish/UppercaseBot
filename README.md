@@ -1,72 +1,118 @@
 # UppercaseBot
 
-Bot Discord qui crée et renomme des salons avec des majuscules alternatives. Par exemple, `A SUPER Channel` devient `𝖠-𝖲𝖴𝖯𝖤𝖱-𝖢hannel`.
+<div align="center">
+**A Discord bot that helps you create and rename channels with alternative uppercase letters**
+https://uppercasebot.nevylish.fr/
+</div>
 
-## Commandes
+## 🚀 Usage
 
-| Commande | Utilisation |
-| --- | --- |
-| `/create-channel` | Crée un salon textuel, forum ou d'annonces. Choisissez une catégorie dans les suggestions ou laissez le bot reprendre celle du salon courant. |
-| `/rename-channel` | Renomme un salon sélectionné dans les suggestions ou saisi par nom ou identifiant. La recherche reconnaît les majuscules alternatives. |
-| `/about` | Affiche un exemple de conversion, les permissions et les liens du bot. |
+1. **Add the bot** to your server using the link below:
 
-Seules les lettres ASCII de `A` à `Z` et les espaces ordinaires sont convertis. Le bot a besoin de **Gérer les salons**. Discord propose les deux commandes de modification par défaut aux membres qui disposent également de cette permission. L'administrateur peut modifier l'accès aux commandes dans les intégrations du serveur. À l'exécution, le bot vérifie les permissions serveur **Gérer les salons**, **Gérer le serveur** ou **Administrateur** pour le membre.
-
-## Démarrage local
-
-Installez Rust 1.89 ou plus récent avec Cargo. Sous Windows, la chaîne MSVC requiert les outils C++ de Visual Studio et le Windows SDK.
-
-Copiez `.env.example` vers `.env`, renseignez `TOKEN`, puis lancez le bot depuis la racine du projet.
-
-```shell
-cargo run --locked
+```
+https://discord.com/oauth2/authorize?client_id=1072283043739467807&permissions=8&integration_type=0&scope=bot+applications.commands
 ```
 
-| Variable | Comportement |
-| --- | --- |
-| `TOKEN` | Jeton du bot Discord. Obligatoire. |
-| `ENVIRONMENT` | `DEV` par défaut pour enregistrer les commandes sur un serveur de test. En `RELEASE`, l'enregistrement est global. |
-| `DEV_GUILD_ID` | Serveur de test. Par défaut, le port reprend l'identifiant de l'ancien serveur de développement. Renseignez l'identifiant d'un serveur où votre bot est installé. |
-| `TOPGG_TOKEN` | Facultatif. En `RELEASE`, publie le nombre de serveurs et de shards sur Top.gg après le démarrage, puis toutes les 30 minutes. |
-| `WEBHOOK_URL` | Facultatif. Envoie un embed lors de l'ajout du bot à un serveur. |
-| `RUST_LOG` | Niveau de journalisation, `info` par défaut. Les logs sont envoyés à la sortie standard. |
+2. **Use the commands**:
 
-Le bot utilise le nombre de shards recommandé par Discord et l'intent non privilégié `GUILDS`. Les shards s'exécutent dans le même processus avec un cache limité aux salons et aux permissions nécessaires.
+- `/create-channel` - Create a new channel with alternative uppercase letters
+- `/rename-channel` - Rename an existing channel with alternative uppercase letters
 
-## Déploiement avec Docker
+## 💻 For Developers
 
-Préparez le fichier `.env`, puis démarrez le conteneur.
+### Prerequisites
 
-```shell
-docker compose up -d --build
-docker compose logs -f uppercase-bot
+- Node.js 20 or higher
+- npm or pnpm
+
+### Installation
+
+1. **Clone the repository**
+
+```bash
+git clone https://github.com/nevylish/UppercaseBot.git
+cd UppercaseBot
 ```
 
-Compose sélectionne le mode `RELEASE`. Les secrets sont fournis au démarrage du conteneur. L'image finale contient le binaire compilé et s'exécute avec un utilisateur non privilégié.
+2. **Install dependencies**
 
-Pour remplacer l'instance Node.js, validez d'abord le mode `DEV` avec un bot de test. Lors du basculement, arrêtez l'instance Node.js avant de lancer le binaire Rust avec le même jeton. En conservant l'application Discord, les installations existantes continuent d'utiliser le même bot.
-
-## Test avec Docker Desktop
-
-Copie `.env.example` vers `.env.dev`, puis renseigne le jeton du bot de test et l'identifiant du serveur où il est installé. La configuration ci-dessous utilise le même Dockerfile que le VPS et enregistre les commandes uniquement sur ce serveur.
-
-```shell
-docker compose --env-file .env.dev -p uppercasebot-dev -f docker-compose.yml -f docker-compose.dev.yml up -d --build
-docker compose --env-file .env.dev -p uppercasebot-dev -f docker-compose.yml -f docker-compose.dev.yml logs -f uppercase-bot
+```bash
+npm install
 ```
 
-Le conteneur s'appelle `uppercase-bot-dev`. Pour l'arrêter, utilise les mêmes options Compose avec `down`.
+3. **Configure environment**
+   Create a `.env` file in the root directory:
 
-Une fois le shard connecté, lance `/about` sur le serveur de test. Avec un compte qui a la permission **Gérer les salons**, crée ensuite un salon `Rust Test` avec `/create-channel`, puis sélectionne-le dans l'autocomplétion de `/rename-channel` pour le renommer en `Docker Test`.
-
-
-## Vérifications locales
-
-```shell
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
-cargo build --locked --release
+```env
+TOKEN=your_discord_bot_token
+TOPGG_TOKEN=your_topgg_token #optional for dev
+WEBHOOK_URL=your_webhook_url #optional for dev
 ```
 
-Licence GPL-3.0. Voir [LICENSE](LICENSE).
+4. **Start the application**
+
+```bash
+npm run build
+npm run start
+```
+
+### Project Structure
+
+```
+UppercaseBot/
+├── src/
+│   ├── base/              # Core application
+│   ├── commands/          # Discord commands
+│   ├── exception/         # Error handling
+│   ├── utils/             # Utility functions
+│   ├── index.ts           # Entry point
+│   └── shard.ts           # Sharding manager
+├── dist/                  # Compiled files
+├── .env                   # Environment variables
+├── .prettierrc            # Formatting configuration
+├── docker-compose.yml     # Docker configuration
+├── Dockerfile             # Docker image configuration
+├── package.json           # Dependencies and scripts
+└── tsconfig.json          # TypeScript configuration
+```
+
+### Available Scripts
+
+| Command          | Description                      |
+| ---------------- | -------------------------------- |
+| `npm run build`  | Build the TypeScript project     |
+| `npm run dev`    | Compile TypeScript in watch mode |
+| `npm run start`  | Start the bot                    |
+| `npm run clean`  | Clean the dist directory         |
+| `npm run format` | Format code using Prettier       |
+
+## 🐳 Docker
+
+### Quick Deployment
+
+The project can be easily deployed using Docker Compose.
+
+```bash
+docker-compose up -d
+```
+
+## 🤝 Contributing
+
+This project is open for contributions!
+
+## 📄 License
+
+This project is licensed under the GPL-3.0 License - see the [LICENSE](LICENSE) file for details.
+
+## 📞 Support
+
+For support, please:
+
+- Open an issue on GitHub
+- Contact me at [bonjour@nevylish.fr](mailto:bonjour@nevylish.fr)
+
+---
+
+<div align="center">
+  <sub>© Strachamia Studios</sub>
+</div>
