@@ -1,5 +1,9 @@
 services:
   uppercase-bot:
+    image: uppercasebot:dev
+    build:
+      context: .
+    pull_policy: never
     container_name: uppercase-bot-dev
     restart: "no"
     env_file: !override
