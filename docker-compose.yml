@@ -1,6 +1,7 @@
 services:
   uppercase-bot:
-    build: .
+    image: ghcr.io/nevylish/uppercasebot:${UPPERCASEBOT_IMAGE_TAG:-latest}
+    platform: linux/amd64
     container_name: uppercase-bot
     restart: unless-stopped
     env_file: .env
