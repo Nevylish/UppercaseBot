@@ -1,5 +1,9 @@
-dist
-pnpm-lock.yaml
-.env
-node_modules
-.idea
+/target/
+/.env
+/.env.*
+!/.env.example
+
+# Artifacts from older checkouts
+/dist/
+/node_modules/
+/.idea/
