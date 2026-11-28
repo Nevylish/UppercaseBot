@@ -1,0 +1,8 @@
+services:
+  uppercase-bot:
+    container_name: uppercase-bot-dev
+    restart: "no"
+    env_file: !override
+      - .env.dev
+    environment:
+      ENVIRONMENT: DEV
