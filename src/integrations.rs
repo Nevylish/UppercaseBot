@@ -1,33 +1,31 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use chrono::DateTime;
-use reqwest::Url;
-use serde::Serialize;
+use chrono::{DateTime, TimeZone, Utc};
+use chrono_tz::Europe::Paris;
+use reqwest::{
+    StatusCode, Url,
+    header::{AUTHORIZATION, HeaderMap, HeaderValue},
+};
+use serde::{Deserialize, Serialize};
 use tokio::{
     sync::watch,
-    time::{Instant, MissedTickBehavior, interval_at},
+    time::{Instant, MissedTickBehavior, interval_at, sleep},
 };
 use twilight_http::Client;
-use twilight_model::{
-    channel::message::embed::{EmbedImage, EmbedThumbnail},
-    guild::Guild,
-    id::{
-        Id,
-        marker::{GuildMarker, UserMarker, WebhookMarker},
-    },
-    user::CurrentUser,
-    util::ImageHash,
+use twilight_model::id::{
+    Id,
+    marker::{GuildMarker, WebhookMarker},
 };
 
 use crate::{names, replies};
 
-pub struct JoinWebhook {
+pub struct DailyStatsWebhook {
     id: Id<WebhookMarker>,
     token: String,
 }
 
-impl JoinWebhook {
+impl DailyStatsWebhook {
     pub fn parse(value: &str) -> Result<Self> {
         let url = Url::parse(value).map_err(|_| anyhow::anyhow!("WEBHOOK_URL is invalid"))?;
         ensure!(
@@ -62,88 +60,157 @@ impl JoinWebhook {
         })
     }
 
-    pub async fn notify(&self, http: &Client, bot: &CurrentUser, guild: JoinNotice) -> Result<()> {
-        let owner = http
-            .guild_member(guild.id, guild.owner)
-            .await?
-            .model()
-            .await?
-            .user;
-        let owner_avatar = owner
-            .avatar
-            .map(|hash| replies::cdn_image(&format!("avatars/{}", owner.id), hash, 128));
-        let owner_name = owner.global_name.as_deref().unwrap_or(&owner.name);
-        let tag = if owner.discriminator == 0 {
-            owner.name.clone()
-        } else {
-            format!("{}#{:04}", owner.name, owner.discriminator)
-        };
+    pub async fn post_daily(&self, http: &Client, token: &str) -> Result<()> {
+        let mut headers = HeaderMap::new();
+        let token = token.strip_prefix("Bot ").unwrap_or(token);
+        let mut authorization = HeaderValue::from_str(&format!("Bot {token}"))
+            .context("Invalid Discord authorization header")?;
+        authorization.set_sensitive(true);
+        headers.insert(AUTHORIZATION, authorization);
+        let client = reqwest::Client::builder()
+            .default_headers(headers)
+            .user_agent(concat!(
+                "DiscordBot (https://github.com/Nevylish/UppercaseBot, ",
+                env!("CARGO_PKG_VERSION"),
+                ")"
+            ))
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let endpoint = Url::parse("https://discord.com/api/v10/users/@me/guilds")?;
 
-        let created = ((guild.id.get() >> 22) + 1_420_070_400_000) / 1000;
-        let formatted_date = DateTime::from_timestamp(created as i64, 0)
-            .map(|date| date.format("%B %-d, %Y %-I:%M:%S %p UTC").to_string())
-            .unwrap_or_else(|| format!("<t:{created}:F>"));
-        let mut notification = replies::embed(
-            format!(
-                "\n\n👥\u{2005}Members: {}\n🌍\u{2005}Region: {}\n🆔\u{2005}Guild ID: `{}`\n📅\u{2005}Created at {formatted_date}\n\u{2005}\u{2005}\u{2005}\u{2005}\u{2005}\u{2005}\u{2005}(<t:{created}:R>)",
-                names::format_count(guild.members),
-                guild.locale,
-                guild.id,
-            ),
-            0x57f287,
-        );
-        let icon = guild
-            .icon
-            .map(|hash| replies::cdn_image(&format!("icons/{}", guild.id), hash, 256));
-        notification.author = Some(replies::author(guild.name, icon.clone()));
-        notification.thumbnail = icon.map(|url| EmbedThumbnail {
-            height: None,
-            proxy_url: None,
-            url,
-            width: None,
-        });
-        notification.footer = Some(replies::footer(
-            format!("{owner_name} — {tag} | {}", owner.id),
-            owner_avatar,
-        ));
-        notification.image = guild.banner.map(|hash| EmbedImage {
-            height: None,
-            proxy_url: None,
-            url: replies::cdn_image(&format!("banners/{}", guild.id), hash, 2048),
-            width: None,
-        });
-        let avatar = replies::avatar_url(bot.id, bot.avatar, bot.discriminator, 256);
-        http.execute_webhook(self.id, &self.token)
-            .username(bot.global_name.as_deref().unwrap_or(&bot.name))
-            .avatar_url(&avatar)
-            .embeds(&[notification])
-            .await?;
-        Ok(())
-    }
-}
+        loop {
+            let midnight = next_midnight(Utc::now());
+            while let Ok(delay) = (midnight - Utc::now()).to_std() {
+                if delay.is_zero() {
+                    break;
+                }
+                sleep(delay).await;
+            }
 
-pub struct JoinNotice {
-    pub id: Id<GuildMarker>,
-    owner: Id<UserMarker>,
-    name: String,
-    locale: String,
-    members: u64,
-    icon: Option<ImageHash>,
-    banner: Option<ImageHash>,
-}
+            let totals = match fetch_guild_totals(&client, &endpoint).await {
+                Ok(totals) => totals,
+                Err(error) => {
+                    tracing::warn!(%error, "Unable to calculate Discord totals for the daily webhook");
+                    continue;
+                }
+            };
 
-impl From<Guild> for JoinNotice {
-    fn from(guild: Guild) -> Self {
-        Self {
-            id: guild.id,
-            owner: guild.owner_id,
-            name: guild.name,
-            locale: guild.preferred_locale,
-            members: guild.member_count.unwrap_or_default(),
-            icon: guild.icon,
-            banner: guild.banner,
+            if http
+                .execute_webhook(self.id, &self.token)
+                .embeds(&[daily_report(totals)])
+                .await
+                .is_err()
+            {
+                tracing::warn!("Unable to send the Discord daily stats webhook");
+            } else {
+                tracing::info!("Sent the Discord daily stats webhook");
+            }
         }
     }
+}
+
+fn next_midnight(now: DateTime<Utc>) -> DateTime<Utc> {
+    let tomorrow = now
+        .with_timezone(&Paris)
+        .date_naive()
+        .succ_opt()
+        .expect("next calendar day");
+    Paris
+        .from_local_datetime(&tomorrow.and_hms_opt(0, 0, 0).expect("midnight"))
+        .single()
+        .expect("unambiguous midnight in Paris")
+        .with_timezone(&Utc)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GuildTotals {
+    guilds: usize,
+    members: u64,
+}
+
+#[derive(Deserialize)]
+struct GuildCount {
+    id: Id<GuildMarker>,
+    approximate_member_count: u64,
+}
+
+#[derive(Deserialize)]
+struct DiscordRateLimit {
+    retry_after: f64,
+}
+
+const GUILD_PAGE_SIZE: usize = 200;
+
+async fn fetch_guild_totals(client: &reqwest::Client, endpoint: &Url) -> Result<GuildTotals> {
+    let mut totals = GuildTotals::default();
+    let mut after = 0;
+
+    loop {
+        let mut url = endpoint.clone();
+        url.query_pairs_mut()
+            .append_pair("limit", &GUILD_PAGE_SIZE.to_string())
+            .append_pair("with_counts", "true")
+            .append_pair("after", &after.to_string());
+        let page = fetch_guild_page(client, &url).await?;
+        for guild in &page {
+            ensure!(
+                guild.id.get() > after,
+                "Discord did not advance guild pagination"
+            );
+            totals.members += guild.approximate_member_count;
+        }
+        totals.guilds += page.len();
+        if page.len() < GUILD_PAGE_SIZE {
+            return Ok(totals);
+        }
+        after = page
+            .iter()
+            .map(|guild| guild.id.get())
+            .max()
+            .expect("full guild page");
+    }
+}
+
+async fn fetch_guild_page(client: &reqwest::Client, url: &Url) -> Result<Vec<GuildCount>> {
+    for attempt in 0..3 {
+        let response = client
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        if response.status() != StatusCode::TOO_MANY_REQUESTS {
+            return Ok(response
+                .error_for_status()
+                .map_err(reqwest::Error::without_url)?
+                .json()
+                .await
+                .map_err(reqwest::Error::without_url)?);
+        }
+        if attempt < 2 {
+            let limit: DiscordRateLimit =
+                response.json().await.map_err(reqwest::Error::without_url)?;
+            let delay = Duration::try_from_secs_f64(limit.retry_after)
+                .context("Invalid Discord retry delay")?;
+            ensure!(
+                delay <= Duration::from_secs(60),
+                "Discord guild list rate limit exceeds one minute"
+            );
+            sleep(delay).await;
+        }
+    }
+    anyhow::bail!("Discord guild list remained rate limited")
+}
+
+fn daily_report(totals: GuildTotals) -> twilight_model::channel::message::embed::Embed {
+    replies::embed(
+        format!(
+            "**Guilds:** {}\n**Total members (approx.):** {}",
+            names::format_count(totals.guilds as u64),
+            names::format_count(totals.members),
+        ),
+        0x57f287,
+    )
 }
 
 #[derive(Serialize)]
@@ -203,5 +270,96 @@ pub async fn post_topgg_stats(
                 tracing::warn!(error = %error.without_url(), "Unable to post Top.gg stats")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn midnight_in_paris_follows_summer_and_winter_time() {
+        let utc = |month, day, hour| Utc.with_ymd_and_hms(2026, month, day, hour, 0, 0).unwrap();
+        assert_eq!(next_midnight(utc(3, 28, 23)), utc(3, 29, 22));
+        assert_eq!(next_midnight(utc(10, 24, 22)), utc(10, 25, 23));
+    }
+
+    #[tokio::test]
+    async fn report_combines_paginated_counts_without_per_guild_details() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/guilds", listener.local_addr().unwrap())).unwrap();
+        let server = thread::spawn(move || {
+            let first: Vec<_> = (1..=GUILD_PAGE_SIZE)
+                .map(|id| json!({ "id": id.to_string(), "approximate_member_count": 5, "name": "private" }))
+                .collect();
+            for (cursor, status, body) in [
+                (0, "429 Too Many Requests", json!({"retry_after": 0})),
+                (0, "200 OK", json!(first)),
+                (
+                    GUILD_PAGE_SIZE,
+                    "200 OK",
+                    json!([{
+                        "id": (GUILD_PAGE_SIZE + 1).to_string(),
+                        "approximate_member_count": 7,
+                        "name": "also private"
+                    }]),
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(
+                    line,
+                    format!(
+                        "GET /guilds?limit={GUILD_PAGE_SIZE}&with_counts=true&after={cursor} HTTP/1.1\r\n"
+                    )
+                );
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let body = body.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ).unwrap();
+            }
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let totals = fetch_guild_totals(&client, &url).await.unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            totals,
+            GuildTotals {
+                guilds: 201,
+                members: 1_007
+            }
+        );
+        let report = daily_report(totals);
+        assert_eq!(
+            report.description.as_deref(),
+            Some("**Guilds:** 201\n**Total members (approx.):** 1.007")
+        );
+        assert!(report.author.is_none() && report.footer.is_none() && report.image.is_none());
     }
 }

@@ -35,7 +35,7 @@ use twilight_model::{
 use crate::{
     cache::{CachedChannel, GuildState, Guilds, collect_roles},
     config::Config,
-    integrations::{JoinNotice, JoinWebhook},
+    integrations::DailyStatsWebhook,
     replies::CommandMentions,
 };
 
@@ -43,7 +43,6 @@ struct Bot {
     http: Client,
     user: CurrentUser,
     mentions: CommandMentions,
-    webhook: Option<JoinWebhook>,
 }
 
 #[tokio::main]
@@ -58,7 +57,7 @@ async fn main() -> Result<()> {
     let webhook = config
         .webhook_url
         .as_deref()
-        .map(JoinWebhook::parse)
+        .map(DailyStatsWebhook::parse)
         .transpose()?;
     let http = Client::new(config.token.clone());
     let user = http
@@ -95,7 +94,7 @@ async fn main() -> Result<()> {
         name: "/about".into(),
         url: None,
     };
-    let gateway = ConfigBuilder::new(config.token, Intents::GUILDS)
+    let gateway = ConfigBuilder::new(config.token.clone(), Intents::GUILDS)
         .proxy_url(connection.url)
         .queue(queue)
         .presence(UpdatePresencePayload::new(
@@ -110,7 +109,6 @@ async fn main() -> Result<()> {
         http,
         user,
         mentions,
-        webhook,
     });
 
     tracing::info!(shards = shard_count, bot = %bot.user.name, "Starting Discord gateway");
@@ -135,6 +133,15 @@ async fn main() -> Result<()> {
         })
     });
 
+    let daily_stats = webhook.map(|webhook| {
+        let bot = Arc::clone(&bot);
+        tokio::spawn(async move {
+            if let Err(error) = webhook.post_daily(&bot.http, &config.token).await {
+                tracing::warn!(%error, "Discord daily stats task stopped");
+            }
+        })
+    });
+
     let outcome = tokio::select! {
         signal = shutdown_signal() => signal.context("Unable to listen for the shutdown signal"),
         stopped = sharding.join_next() => match stopped {
@@ -146,6 +153,9 @@ async fn main() -> Result<()> {
 
     tracing::info!("Stopping Discord gateway");
     shutdown_tx.send_replace(true);
+    if let Some(daily_stats) = daily_stats {
+        daily_stats.abort();
+    }
     if let Some(topgg) = topgg {
         topgg.abort();
     }
@@ -266,19 +276,7 @@ async fn run_shard(
                     Event::Resumed => tracing::info!(shard = %id, "Discord shard resumed"),
                     Event::GuildCreate(event) => match *event {
                         GuildCreate::Available(guild) => {
-                            let previous = guilds.insert(guild.id, Some(GuildState::new(&guild, bot.user.id)));
-                            if previous.is_none() && bot.webhook.is_some() {
-                                let bot = Arc::clone(&bot);
-                                let guild = JoinNotice::from(guild);
-                                jobs.spawn(async move {
-                                    let guild_id = guild.id;
-                                    if let Some(webhook) = &bot.webhook
-                                        && let Err(error) = webhook.notify(&bot.http, &bot.user, guild).await
-                                    {
-                                        tracing::warn!(guild = %guild_id, %error, "Unable to send the server join webhook");
-                                    }
-                                });
-                            }
+                            guilds.insert(guild.id, Some(GuildState::new(&guild, bot.user.id)));
                         }
                         GuildCreate::Unavailable(guild) => { guilds.insert(guild.id, None); }
                     },
