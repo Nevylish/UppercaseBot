@@ -9,6 +9,7 @@ license = "GPL-3.0-only"
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["now"] }
+chrono-tz = "0.10"
 dotenvy = "0.15"
 icu_collator = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
