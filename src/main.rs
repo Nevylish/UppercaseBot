@@ -126,6 +126,7 @@ async fn main() -> Result<()> {
     }
 
     let topgg = config.topgg_token.map(|token| {
+        let stats = stats.clone();
         tokio::spawn(async move {
             if let Err(error) = integrations::post_topgg_stats(token, stats).await {
                 tracing::warn!(%error, "Top.gg stats task stopped");
@@ -136,7 +137,7 @@ async fn main() -> Result<()> {
     let daily_stats = webhook.map(|webhook| {
         let bot = Arc::clone(&bot);
         tokio::spawn(async move {
-            if let Err(error) = webhook.post_daily(&bot.http, &config.token).await {
+            if let Err(error) = webhook.post_daily(&bot.http, &config.token, stats).await {
                 tracing::warn!(%error, "Discord daily stats task stopped");
             }
         })

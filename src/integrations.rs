@@ -60,7 +60,12 @@ impl DailyStatsWebhook {
         })
     }
 
-    pub async fn post_daily(&self, http: &Client, token: &str) -> Result<()> {
+    pub async fn post_daily(
+        &self,
+        http: &Client,
+        token: &str,
+        shards: watch::Receiver<Vec<Option<usize>>>,
+    ) -> Result<()> {
         let mut headers = HeaderMap::new();
         let token = token.strip_prefix("Bot ").unwrap_or(token);
         let mut authorization = HeaderValue::from_str(&format!("Bot {token}"))
@@ -88,6 +93,7 @@ impl DailyStatsWebhook {
                 sleep(delay).await;
             }
 
+            let guilds_before = shards.borrow().iter().copied().sum::<Option<usize>>();
             let totals = match fetch_guild_totals(&client, &endpoint).await {
                 Ok(totals) => totals,
                 Err(error) => {
@@ -96,9 +102,17 @@ impl DailyStatsWebhook {
                 }
             };
 
+            let report = daily_report(totals, guilds_before, &shards.borrow());
+            let report = match report {
+                Ok(report) => report,
+                Err(error) => {
+                    tracing::warn!(%error, "Skipping an incomplete Discord daily stats report");
+                    continue;
+                }
+            };
             if http
                 .execute_webhook(self.id, &self.token)
-                .embeds(&[daily_report(totals)])
+                .embeds(&[report])
                 .await
                 .is_err()
             {
@@ -153,6 +167,10 @@ async fn fetch_guild_totals(client: &reqwest::Client, endpoint: &Url) -> Result<
             .append_pair("with_counts", "true")
             .append_pair("after", &after.to_string());
         let page = fetch_guild_page(client, &url).await?;
+        // Discord can return a short page even when more guilds follow.
+        if page.is_empty() {
+            return Ok(totals);
+        }
         for guild in &page {
             ensure!(
                 guild.id.get() > after,
@@ -161,14 +179,11 @@ async fn fetch_guild_totals(client: &reqwest::Client, endpoint: &Url) -> Result<
             totals.members += guild.approximate_member_count;
         }
         totals.guilds += page.len();
-        if page.len() < GUILD_PAGE_SIZE {
-            return Ok(totals);
-        }
         after = page
             .iter()
             .map(|guild| guild.id.get())
             .max()
-            .expect("full guild page");
+            .expect("non-empty guild page");
     }
 }
 
@@ -202,15 +217,31 @@ async fn fetch_guild_page(client: &reqwest::Client, url: &Url) -> Result<Vec<Gui
     anyhow::bail!("Discord guild list remained rate limited")
 }
 
-fn daily_report(totals: GuildTotals) -> twilight_model::channel::message::embed::Embed {
-    replies::embed(
+fn daily_report(
+    totals: GuildTotals,
+    guilds_before: Option<usize>,
+    shards: &[Option<usize>],
+) -> Result<twilight_model::channel::message::embed::Embed> {
+    let guilds_after = shards.iter().copied().sum::<Option<usize>>();
+    if let (Some(before), Some(after)) = (guilds_before, guilds_after) {
+        let minimum = before.min(after);
+        ensure!(
+            totals.guilds >= minimum,
+            "Discord returned {} guilds but the gateway knows at least {minimum}",
+            totals.guilds
+        );
+    }
+
+    let active_shards = shards.iter().flatten().count();
+    Ok(replies::embed(
         format!(
-            "**Guilds:** {}\n**Total members (approx.):** {}",
+            "**Guilds:** {}\n**Total members (approx.):** {}\n**Active shards:** {active_shards}/{}",
             names::format_count(totals.guilds as u64),
             names::format_count(totals.members),
+            shards.len(),
         ),
         0x57f287,
-    )
+    ))
 }
 
 #[derive(Serialize)]
@@ -293,25 +324,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn report_combines_paginated_counts_without_per_guild_details() {
+    async fn report_continues_after_short_pages_and_only_shows_totals() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = Url::parse(&format!("http://{}/guilds", listener.local_addr().unwrap())).unwrap();
         let server = thread::spawn(move || {
-            let first: Vec<_> = (1..=GUILD_PAGE_SIZE)
+            let first: Vec<_> = (1..GUILD_PAGE_SIZE)
                 .map(|id| json!({ "id": id.to_string(), "approximate_member_count": 5, "name": "private" }))
                 .collect();
             for (cursor, status, body) in [
                 (0, "429 Too Many Requests", json!({"retry_after": 0})),
                 (0, "200 OK", json!(first)),
                 (
-                    GUILD_PAGE_SIZE,
+                    GUILD_PAGE_SIZE - 1,
                     "200 OK",
-                    json!([{
-                        "id": (GUILD_PAGE_SIZE + 1).to_string(),
-                        "approximate_member_count": 7,
-                        "name": "also private"
-                    }]),
+                    json!([
+                        {
+                            "id": GUILD_PAGE_SIZE.to_string(),
+                            "approximate_member_count": 7,
+                            "name": "also private"
+                        },
+                        {
+                            "id": (GUILD_PAGE_SIZE + 1).to_string(),
+                            "approximate_member_count": 8
+                        }
+                    ]),
                 ),
+                (GUILD_PAGE_SIZE + 1, "200 OK", json!([])),
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
@@ -352,14 +390,29 @@ mod tests {
             totals,
             GuildTotals {
                 guilds: 201,
-                members: 1_007
+                members: 1_010
             }
         );
-        let report = daily_report(totals);
+        let report = daily_report(totals, Some(201), &[Some(130), None, Some(70)]).unwrap();
         assert_eq!(
             report.description.as_deref(),
-            Some("**Guilds:** 201\n**Total members (approx.):** 1.007")
+            Some("**Guilds:** 201\n**Total members (approx.):** 1.010\n**Active shards:** 2/3")
         );
         assert!(report.author.is_none() && report.footer.is_none() && report.image.is_none());
+    }
+
+    #[test]
+    fn report_rejects_rest_totals_below_the_connected_shards() {
+        let totals = GuildTotals {
+            guilds: 199,
+            members: 165_733,
+        };
+        let report = daily_report(totals, Some(3200), &[Some(1600), Some(1600)]);
+        assert!(
+            report
+                .unwrap_err()
+                .to_string()
+                .contains("gateway knows at least 3200")
+        );
     }
 }
